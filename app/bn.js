@@ -45,39 +45,15 @@
 const crypto = require('crypto');
 const { Fsum } = require('./numerics');
 const dd = require('./dd');
+const { ValidationError, ConflictError, LimitError } = require('./errors');
+const mining = require('./mining');
 
 const DEFAULT_DIM = 1;
 // Cap on stored x-values (doubles) across pending micro-batches.  Each x is
 // stored once, so this bounds data memory at ~8 * maxPendingValues bytes on
-// top of the fixed-size aggregates.
-const DEFAULT_MAX_PENDING_VALUES = 400000;
-
-class ValidationError extends Error {
-  constructor(message) {
-    super(message);
-    this.name = 'ValidationError';
-    this.statusCode = 400;
-    this.code = 'invalid_request';
-  }
-}
-
-class ConflictError extends Error {
-  constructor(message) {
-    super(message);
-    this.name = 'ConflictError';
-    this.statusCode = 409;
-    this.code = 'conflict';
-  }
-}
-
-class LimitError extends Error {
-  constructor(message) {
-    super(message);
-    this.name = 'LimitError';
-    this.statusCode = 413;
-    this.code = 'limit_exceeded';
-  }
-}
+// top of the fixed-size aggregates.  The default covers the negative-mining
+// requirement of 10k candidate images at dim 64 (640k values) with headroom.
+const DEFAULT_MAX_PENDING_VALUES = 1100000;
 
 function isFiniteNumber(v) {
   return typeof v === 'number' && Number.isFinite(v);
@@ -95,6 +71,16 @@ function normalizeMask(mask, what) {
   if (mask === false) return 0;
   if (mask === 0 || mask === 1) return mask;
   throw new ValidationError(`${what}: mask must be 0 or 1`);
+}
+
+/**
+ * Image identifiers and class labels are non-empty strings; numbers are
+ * accepted and canonicalised to their decimal spelling (like ids).
+ */
+function normalizeLabel(value, what) {
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  if (typeof value === 'string' && value.length > 0) return value;
+  throw new ValidationError(`${what} must be a non-empty string`);
 }
 
 function normalizeVector(value, dim, what) {
@@ -342,6 +328,13 @@ class Coordinator {
     this._anchorId = null;
     this._rev = 0;
     this._stats = null;
+
+    // Samples of each micro-batch carry an image id and a class label.  The
+    // most recent successful commits form the negative-mining candidate pool;
+    // only their valid (mask = 1) fully labelled images are candidates.
+    this.commitLog = []; // [{version, stepIds, kept}], oldest first, max 4
+    this._candidates = null; // cached candidate list for mining
+    this._pendingImages = null; // lazy image-id -> step id for the pending round
   }
 
   _bump() {
@@ -394,19 +387,25 @@ class Coordinator {
     }
     const id = normalizeId(input.id);
     let rawItems = input.items;
-    if (rawItems === undefined && input.x !== undefined && input.g !== undefined) {
+    if (rawItems === undefined && input.packed === undefined && input.x !== undefined && input.g !== undefined) {
       rawItems = [{ x: input.x, g: input.g, mask: input.mask }];
     }
-    if (!Array.isArray(rawItems) || rawItems.length === 0) {
+    const packedInput = input.packed;
+    if (rawItems === undefined && !packedInput) {
+      throw new ValidationError(`step ${id}: items must be a non-empty array`);
+    }
+    if (rawItems !== undefined && (!Array.isArray(rawItems) || rawItems.length === 0)) {
       throw new ValidationError(`step ${id}: items must be a non-empty array`);
     }
 
     const dim = this.dim;
-    const count = rawItems.length;
+    const count = packedInput ? packedInput.count : rawItems.length;
 
     if (this.committed.has(id) || this.steps.has(id)) {
       // Validate and fingerprint once, then compare.
-      const { normalized, hash } = normalizeItems(rawItems, dim, id);
+      const { normalized, hash } = packedInput
+        ? normalizePacked(packedInput, dim, id)
+        : normalizeItems(rawItems, dim, id);
       if (this.committed.has(id)) {
         if (this.committed.get(id) !== hash) {
           throw new ConflictError(`step ${id} was already committed with different content`);
@@ -426,7 +425,32 @@ class Coordinator {
       );
     }
 
-    const { normalized, hash } = normalizeItems(rawItems, dim, id);
+    const { normalized, hash } = packedInput
+      ? normalizePacked(packedInput, dim, id)
+      : normalizeItems(rawItems, dim, id);
+
+    // Within one round (the pending set) a valid image id may appear only
+    // once; a second batch claiming it is a conflict.  Masked items are
+    // ignored entirely, so they neither claim ids nor conflict.
+    const images = normalized.images;
+    if (images !== null) {
+      const index = this._pendingImageIndex();
+      const inBatch = new Set();
+      for (let i = 0; i < count; i++) {
+        const image = images[i];
+        if (image === null) continue;
+        if (inBatch.has(image)) {
+          throw new ConflictError(`step ${id}: image ${image} appears more than once in this batch`);
+        }
+        inBatch.add(image);
+        const owner = index.get(image);
+        if (owner !== undefined) {
+          throw new ConflictError(`step ${id}: image ${image} already appears in step ${owner}`);
+        }
+      }
+      for (const image of inBatch) index.set(image, id);
+    }
+
     const local = localAggregate(normalized.xs, normalized.gs, normalized.masks, count, dim);
     const step = {
       id,
@@ -435,6 +459,8 @@ class Coordinator {
       xs: normalized.xs,
       gs: normalized.gs,
       masks: normalized.masks,
+      images: normalized.images,
+      labels: normalized.labels,
       local,
       hash,
     };
@@ -454,6 +480,22 @@ class Coordinator {
     return { id, duplicate: false, committed: false };
   }
 
+  /** Index of valid image ids in the pending round, for O(1) duplicate checks. */
+  _pendingImageIndex() {
+    if (!this._pendingImages) {
+      this._pendingImages = new Map();
+      for (const step of this.steps.values()) {
+        if (step.images === null) continue;
+        for (let i = 0; i < step.count; i++) {
+          if (step.masks[i] === 1 && step.images[i] !== null && !this._pendingImages.has(step.images[i])) {
+            this._pendingImages.set(step.images[i], step.id);
+          }
+        }
+      }
+    }
+    return this._pendingImages;
+  }
+
   withdrawStep(id) {
     normalizeId(id);
     const step = this.steps.get(id);
@@ -465,6 +507,7 @@ class Coordinator {
     }
     this.steps.delete(id);
     this._pendingValues -= step.count * this.dim;
+    this._pendingImages = null;
 
     // Rebuild the union from the remaining per-step aggregates.  This is
     // O(steps * dim), exact w.r.t. the canonical locals, and avoids any
@@ -507,10 +550,228 @@ class Coordinator {
           x[c] = s.xs[i * dim + c];
           g[c] = s.gs[i * dim + c];
         }
-        items[i] = { x, g, mask: s.masks[i] };
+        const item = { x, g, mask: s.masks[i] };
+        if (s.images !== null) item.image = s.images[i];
+        if (s.labels !== null) item.label = s.labels[i];
+        items[i] = item;
       }
       return { id: s.id, items };
     });
+  }
+
+  // ------------------------------------------------------ negative mining
+
+  /**
+   * Record the just-accepted round in the candidate pool: the last four
+   * successful commits keep their valid, fully labelled images as candidates.
+   * A masked item (or one without both image and label) is not a candidate.
+   *
+   * Features are not copied: each round keeps a reference to the flat x array
+   * of its committed steps, and an image entry is (round, step index, item).
+   */
+  _recordCommit(stepIds) {
+    const rounds = [];
+    let count = 0;
+    for (const id of stepIds) {
+      const step = this.steps.get(id);
+      if (!step || step.images === null || step.labels === null || step.xs === null) continue;
+      const idx = [];
+      for (let i = 0; i < step.count; i++) {
+        if (step.masks[i] === 1 && step.images[i] !== null && step.labels[i] !== null) idx.push(i);
+      }
+      if (idx.length === 0) continue;
+      rounds.push({
+        id,
+        xs: step.xs,
+        images: step.images,
+        labels: step.labels,
+        rows: Int32Array.from(idx),
+        dim: step.dim,
+      });
+      count += idx.length;
+    }
+    this.commitLog.push({ version: this.version, stepIds: stepIds.slice(), rounds, kept: count });
+    while (this.commitLog.length > 4) this.commitLog.shift();
+    this._candidates = null;
+
+    // Committed batches are no longer pending: their gradients are folded into
+    // the state and only candidate features (x of labelled, valid items) are
+    // still referenced by the pool.  Release everything else.
+    for (const id of stepIds) {
+      const step = this.steps.get(id);
+      if (!step) continue;
+      step.gs = null;
+      step.masks = null;
+      if (step.images === null || step.labels === null) step.xs = null;
+    }
+  }
+
+  /**
+   * Candidate images for mining: valid, labelled images of the last up to
+   * four successful commits, de-duplicated by image id (the newest commit
+   * wins, then the later item within a commit), in canonical (image id) order.
+   *
+   * The pool is flat (a batch may hold tens of thousands of candidates):
+   *   {ids, labels, featAt(n) -> Float64Array, count}
+   * This keeps the same memory bound as the stored payloads themselves.
+   */
+  _candidatePool() {
+    if (this._candidates) return this._candidates;
+    const byImage = new Map();
+    for (const entry of this.commitLog) {
+      for (const round of entry.rounds) {
+        for (let k = 0; k < round.rows.length; k++) {
+          const i = round.rows[k];
+          byImage.delete(round.images[i]);
+          byImage.set(round.images[i], { round, row: i });
+        }
+      }
+    }
+    const ids = Array.from(byImage.keys()).sort();
+    const labels = new Array(ids.length);
+    const refs = new Array(ids.length);
+    for (let i = 0; i < ids.length; i++) {
+      const hit = byImage.get(ids[i]);
+      labels[i] = hit.round.labels[hit.row];
+      refs[i] = hit;
+    }
+    this._candidates = { ids, labels, refs, count: ids.length };
+    return this._candidates;
+  }
+
+  /** Feature vector of candidate `n` in the cached pool. */
+  _candidateFeat(pool, n) {
+    const ref = pool.refs[n];
+    const dim = ref.round.dim;
+    return ref.round.xs.subarray(ref.row * dim, (ref.row + 1) * dim);
+  }
+
+  /** Reusable projection exactly matching the /v1/infer output expression. */
+  _projector() {
+    const dim = this.dim;
+    const mean = new Float64Array(dim);
+    const meanLo = new Float64Array(dim);
+    const variance = new Float64Array(dim);
+    for (let c = 0; c < dim; c++) {
+      mean[c] = this.mH[c];
+      meanLo[c] = this.mL[c];
+      variance[c] = this.v[c];
+    }
+    const gamma = this.gamma;
+    const beta = this.beta;
+    const eps = this.eps;
+    return (x) => {
+      const y = new Float64Array(dim);
+      for (let c = 0; c < dim; c++) {
+        const sd = Math.sqrt(variance[c] + eps);
+        const xc = centered(x[c], mean[c], meanLo[c]);
+        y[c] = gamma[c] * (xc / sd) + beta[c];
+      }
+      return y;
+    };
+  }
+
+  /**
+   * Cross-card negative mining.
+   *
+   * @param {object} request {pairs:[{id, mask, label, anchor, positive}]}
+   *   anchor/positive are raw feature vectors; they are projected through
+   *   /v1/infer's output before distances are taken.
+   * @returns {object} {version, pairs:[{id, negative, gap}], threshold} or a
+   *   batch-level unsolvable result.
+   */
+  mineNegatives(request = {}) {
+    if (!request || typeof request !== 'object') {
+      throw new ValidationError('mining request must be an object');
+    }
+    if (!Array.isArray(request.pairs) || request.pairs.length === 0) {
+      throw new ValidationError('pairs must be a non-empty array');
+    }
+    const dim = this.dim;
+    const pairs = [];
+    const seen = new Set();
+    for (let i = 0; i < request.pairs.length; i++) {
+      const raw = request.pairs[i];
+      if (!raw || typeof raw !== 'object') {
+        throw new ValidationError(`pairs[${i}] must be an object`);
+      }
+      const id = normalizeLabel(raw.id, `pairs[${i}] id`);
+      if (seen.has(id)) throw new ValidationError(`pairs[${i}]: duplicate pair id ${id}`);
+      seen.add(id);
+      const mask = normalizeMask(raw.mask, `pair ${id}`);
+      const label = normalizeLabel(raw.label, `pair ${id} label`);
+      const anchor = normalizeVector(raw.anchor, dim, `pair ${id} anchor`);
+      const positive = normalizeVector(raw.positive, dim, `pair ${id} positive`);
+      pairs.push({ id, mask, label, anchor, positive });
+    }
+
+    const valid = pairs.filter((p) => p.mask === 1);
+    const pool = this._candidatePool();
+
+    // Canonical pair order (by id) makes the result independent of order.
+    valid.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    if (valid.length === 0) {
+      return {
+        version: this.version,
+        solved: true,
+        reason: null,
+        pairs: [],
+        assignments: [],
+        threshold: 0,
+      };
+    }
+    if (pool.count === 0) {
+      return {
+        version: this.version,
+        solved: false,
+        reason: 'no_candidate_images',
+        pairs: [],
+        assignments: [],
+        threshold: null,
+      };
+    }
+
+    const project = this._projector();
+    const edges = mining.selectEdges({
+      pairs: valid,
+      candidateCount: pool.count,
+      candidateLabel: (n) => pool.labels[n],
+      candidateFeat: (n) => this._candidateFeat(pool, n),
+      project,
+    });
+    const solved = mining.solve(edges, valid.length, pool.count);
+    if (!solved.feasible) {
+      return {
+        version: this.version,
+        solved: false,
+        reason: 'no_feasible_assignment',
+        pairs: [],
+        assignments: [],
+        threshold: null,
+      };
+    }
+
+    const assignments = valid.map((pair, r) => {
+      const col = solved.assignment[r];
+      const cand = pool.ids[col];
+      const edge = edges[r];
+      let gap = null;
+      for (let i = 0; i < edge.cols.length; i++) {
+        if (edge.cols[i] === col) {
+          gap = edge.gaps[i];
+          break;
+        }
+      }
+      return { id: pair.id, label: pair.label, negative: cand, gap };
+    });
+    return {
+      version: this.version,
+      solved: true,
+      reason: null,
+      pairs: assignments,
+      assignments,
+      threshold: solved.threshold,
+    };
   }
 
   // -------------------------------------------------------------- analysis
@@ -785,8 +1046,10 @@ class Coordinator {
     this.version += 1;
     this.commits += 1;
     for (const entry of cleared) this.committed.set(entry.id, entry.hash);
+    this._recordCommit(pendingIds);
     this.steps.clear();
     this._pendingValues = 0;
+    this._pendingImages = null;
     this._acc.clear();
     this._anchorId = null;
     this._bump();
@@ -860,6 +1123,8 @@ class Coordinator {
       loss: this.loss(),
       pending_values: this._pendingValues,
       pending_valid: this._acc.N,
+      candidate_commits: this.commitLog.length,
+      candidate_images: this._candidatePool().count,
     };
   }
 
@@ -870,15 +1135,75 @@ class Coordinator {
 }
 
 /**
+ * Packed form of {@see normalizeItems}: flat typed arrays already in the
+ * canonical layout, plus parallel image/label arrays.  Nothing is copied.
+ */
+function normalizePacked(packed, dim, id) {
+  const { xs, gs, masks, images, labels, count } = packed;
+  if (!Number.isInteger(count) || count < 1) {
+    throw new ValidationError(`step ${id}: count must be a positive integer`);
+  }
+  if (xs.length !== count * dim || gs.length !== count * dim) {
+    throw new ValidationError(`step ${id}: x/g payloads must hold count * dim values`);
+  }
+  if (masks !== null && masks.length !== count) {
+    throw new ValidationError(`step ${id}: masks payload length must equal count`);
+  }
+  const maskArr = masks === null ? new Uint8Array(count).fill(1) : masks;
+  const img = new Array(count).fill(null);
+  const lab = new Array(count).fill(null);
+  let anyImage = false;
+  let anyLabel = false;
+  for (let i = 0; i < count; i++) {
+    const mask = normalizeMask(maskArr[i], `step ${id} item ${i}`);
+    maskArr[i] = mask;
+    if (mask !== 1) continue;
+    if (images[i] !== undefined && images[i] !== null) {
+      img[i] = normalizeLabel(images[i], `step ${id} item ${i} image`);
+      anyImage = true;
+    }
+    if (labels[i] !== undefined && labels[i] !== null) {
+      lab[i] = normalizeLabel(labels[i], `step ${id} item ${i} label`);
+      anyLabel = true;
+    }
+  }
+  if (anyImage !== anyLabel) {
+    throw new ValidationError(`step ${id}: images and labels must be provided together`);
+  }
+  const annotated = anyImage && anyLabel;
+  return {
+    normalized: {
+      xs,
+      gs,
+      masks: maskArr,
+      images: annotated ? img : null,
+      labels: annotated ? lab : null,
+    },
+    hash: hashStep(xs, gs, maskArr, count, dim, annotated ? img : null, annotated ? lab : null),
+  };
+}
+
+/**
  * Validate a batch's items and return flat arrays plus a content fingerprint.
  * Masked items are ignored entirely: their payloads are blanked so resending
  * a masked entry with different garbage is a retransmission, not a conflict.
+ *
+ * Each item may optionally carry `image` (an image id) and `label` (its
+ * class).  For valid items they take part in the fingerprint, so changing an
+ * image id or label of a live batch is a conflicting rewrite, while masked
+ * items never do.  `images`/`labels` are null when no item carries them.
  */
 function normalizeItems(rawItems, dim, id) {
   const count = rawItems.length;
   const xs = new Float64Array(count * dim);
   const gs = new Float64Array(count * dim);
   const masks = new Uint8Array(count);
+  let images = null;
+  let labels = null;
+  const hasImage = rawItems.some((it) => it && typeof it === 'object' && it.image !== undefined);
+  const hasLabel = rawItems.some((it) => it && typeof it === 'object' && it.label !== undefined);
+  if (hasImage) images = new Array(count).fill(null);
+  if (hasLabel) labels = new Array(count).fill(null);
 
   for (let i = 0; i < count; i++) {
     const item = rawItems[i];
@@ -888,17 +1213,26 @@ function normalizeItems(rawItems, dim, id) {
     const x = normalizeVector(item.x, dim, `step ${id} item ${i} x`);
     const g = normalizeVector(item.g, dim, `step ${id} item ${i} g`);
     const mask = normalizeMask(item.mask, `step ${id} item ${i}`);
-    if (mask === 1) {
-      xs.set(x, i * dim);
-      gs.set(g, i * dim);
-    }
     masks[i] = mask;
+    if (mask !== 1) continue;
+    xs.set(x, i * dim);
+    gs.set(g, i * dim);
+    // Annotations are optional per item; masked ones are never looked at.
+    if (hasImage && item.image !== undefined && item.image !== null) {
+      images[i] = normalizeLabel(item.image, `step ${id} item ${i} image`);
+    }
+    if (hasLabel && item.label !== undefined && item.label !== null) {
+      labels[i] = normalizeLabel(item.label, `step ${id} item ${i} label`);
+    }
   }
 
-  return { normalized: { xs, gs, masks }, hash: hashStep(xs, gs, masks, count, dim) };
+  return {
+    normalized: { xs, gs, masks, images, labels },
+    hash: hashStep(xs, gs, masks, count, dim, images, labels),
+  };
 }
 
-function hashStep(xs, gs, masks, count, dim) {
+function hashStep(xs, gs, masks, count, dim, images, labels) {
   const h = crypto.createHash('sha256');
   const head = new Uint8Array(12);
   head[0] = count & 0xff;
@@ -911,6 +1245,17 @@ function hashStep(xs, gs, masks, count, dim) {
   h.update(Buffer.from(masks.buffer, masks.byteOffset, masks.byteLength));
   h.update(Buffer.from(xs.buffer, xs.byteOffset, xs.byteLength));
   h.update(Buffer.from(gs.buffer, gs.byteOffset, gs.byteLength));
+  // Only valid items' annotations matter; masked ones are already blanked.
+  if (images !== null) {
+    for (let i = 0; i < count; i++) {
+      if (masks[i] === 1) h.update('i:' + images[i] + '\u0000');
+    }
+  }
+  if (labels !== null) {
+    for (let i = 0; i < count; i++) {
+      if (masks[i] === 1) h.update('l:' + labels[i] + '\u0000');
+    }
+  }
   return h.digest('hex');
 }
 

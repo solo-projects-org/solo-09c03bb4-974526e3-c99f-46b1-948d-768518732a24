@@ -14,7 +14,7 @@ services:
       DIM: "${DIM:-64}"
       EPS: "${EPS:-1}"
       ALPHA: "${ALPHA:-0.5}"
-      MAX_PENDING_VALUES: "${MAX_PENDING_VALUES:-400000}"
+      MAX_PENDING_VALUES: "${MAX_PENDING_VALUES:-1100000}"
     # Hard 64 MiB ceiling on resident memory, matching the budget.
     mem_limit: 64m
     memswap_limit: 64m

@@ -11,8 +11,8 @@ ENV NODE_ENV=production \
     DIM=64 \
     EPS=1 \
     ALPHA=0.5 \
-    MAX_PENDING_VALUES=400000 \
-    NODE_OPTIONS="--max-old-space-size=48 --max-semi-space-size=1"
+    MAX_PENDING_VALUES=1100000 \
+    NODE_OPTIONS="--max-old-space-size=32 --max-semi-space-size=1 --v8-pool-size=0"
 
 WORKDIR /app
 

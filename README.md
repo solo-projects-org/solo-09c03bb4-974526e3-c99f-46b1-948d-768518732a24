@@ -30,7 +30,7 @@ Configuration (environment variables):
 | `EPS` | `1` | Positive `ε` in `sqrt(σ² + ε)`. |
 | `ALPHA` | `0.5` | Momentum in `(0, 1]` for the running `m`, `v`. |
 | `PORT` / `HOST` | `8080` / `0.0.0.0` | Listen address. |
-| `MAX_PENDING_VALUES` | `400000` | Cap on stored `x` values across pending batches (memory guard; 413 when exceeded). |
+| `MAX_PENDING_VALUES` | `1100000` | Cap on stored `x` values across pending batches (memory guard; 413 when exceeded). The default holds 10k candidate images at `C = 64`. |
 
 Version 1 starts at `γ = 1`, `β = 0`, `m = 0`, `v = 1`. Inference always uses
 the current version's `m, v` and **ignores pending steps** (they are "in
@@ -57,7 +57,8 @@ GET    /v1/slices
 ### Micro-batches
 
 ```
-POST   /v1/steps       {"id": "...", "items": [{"x": ..., "g": ..., "mask": 0|1}, ...]}
+POST   /v1/steps       {"id": "...", "items": [{"x": ..., "g": ..., "mask": 0|1,
+                                                "image": "...", "label": "..."}, ...]}
 DELETE /v1/steps/:id
 GET    /v1/steps
 ```
@@ -77,8 +78,95 @@ GET    /v1/steps
   {"id": "...", "count": N,
    "x": "<base64 little-endian float64, N*C values>",
    "g": "<base64 little-endian float64, N*C values>",
-   "masks": "<base64 uint8, N values, optional>"}
+   "masks": "<base64 uint8, N values, optional>",
+   "images": [...], "labels": [...]}
   ```
+
+#### Image ids and classes
+
+Each sample may carry `image` (an image id) and `label` (its class).
+
+* Within one round (the pending set) a **valid** image id may occur only once.
+  A second batch, or a second item, claiming the same id is `409 Conflict`.
+  Masked items never claim an id, and their `image`/`label` are ignored along
+  with the rest of the payload.
+* A retransmission of the same batch is accepted (`duplicate: true`), but
+  changing the `image` or `label` of a live batch is a conflicting rewrite
+  (`409`), exactly like changing `x` or `g`.
+* Withdrawing a batch or a rejected commit never changes the candidate pool
+  described below; `POST /v1/reset` clears it.
+
+#### Negative-mining candidates
+
+A successful commit records its valid, fully labelled images in the candidate
+pool. The pool holds the images of the **last four successful commits**, and
+an image id that repeats takes its newest occurrence. Candidates are addressed
+by image id and carry the class label of the newest copy; their feature vector
+is the `x` stored with their sample.
+
+### Cross-card negative mining
+
+```
+POST /v1/mine
+```
+
+```json
+{
+  "pairs": [
+    {"id": "p1", "mask": 1, "label": "cat",
+     "anchor": 0.2, "positive": 0.3}
+  ]
+}
+```
+
+Each pair (`id` unique within a request) carries a mask, a class label, and
+the feature vectors `x` of its anchor and positive images. Distances are the
+**squared Euclidean distance between the `/v1/infer` outputs** of two features,
+all evaluated at the request's single online version:
+
+```
+d(u, v) = Σ_c ( y_u,c - y_v,c )²        y = infer(x)
+gap(p, n) = d(anchor_p, image_n) - d(anchor_p, positive_p)
+```
+
+The service selects one candidate image per valid pair such that
+
+* the candidate's class differs from the pair's label,
+* the candidate is **strictly farther from the anchor than the positive**
+  (`gap > 0`),
+* no candidate is used twice in the request,
+
+and the batch objective
+
+```
+max_p gap(p, n_p)
+```
+
+is **as small as possible** — i.e. the batch's worst positive/negative distance
+difference is minimized (bottleneck assignment). If no such assignment exists
+the whole request is unsolvable and nothing is returned.
+
+```json
+{
+  "version": 7,
+  "solved": true,
+  "reason": null,
+  "pairs": [{"id": "p1", "label": "cat", "negative": "img42", "gap": 0.0731}],
+  "assignments": [{"id": "p1", "label": "cat", "negative": "img42", "gap": 0.0731}],
+  "threshold": 0.0731
+}
+```
+
+`pairs`/`assignments` are ordered by pair id; `threshold` is the minimized
+worst gap (the largest reported `gap`). An unsolvable request returns
+`solved: false` with `reason: "no_feasible_assignment"` and no pairs; no
+candidate images at all yields `reason: "no_candidate_images"`. Pairs with
+`mask = 0` are validated but ignored.
+
+The result is **independent of presentation**: splitting or merging
+micro-batches, reordering pairs, or changing masked/padding values leaves
+every pair's chosen image unchanged, and the reported gaps agree with a
+reference computation to well within `1e-9` absolute/relative error.
 
 ### Forward / backward
 
@@ -205,20 +293,32 @@ Measured on this machine (C = 64, 400 batches, 160k values):
 | statistics evaluation | ≈ 0.1 ms (same at 1.6M pending values) |
 | commit | ≈ 1 ms |
 | write throughput | ≈ 0.5–0.8 µs per value |
-| peak RSS | ≈ 60 MiB (inside the 64 MiB budget) |
+| negative mining, 64 pairs × 10k candidates | ≈ 150–270 ms |
+| peak RSS, 160k-value bench process | ≈ 57 MiB |
 
-The default `MAX_PENDING_VALUES = 400000` covers the specified 160k-value
-case while keeping data memory bounded; batches beyond it are rejected with
-`413` rather than growing without limit. `tests/perf.test.js` asserts the flat
-scaling and the memory ceiling.
+The default `MAX_PENDING_VALUES = 1100000` covers the specified 160k-value
+case and the 10k-image / 64-dim negative-mining case (640k values) while
+keeping data memory bounded; batches beyond it are rejected with `413` rather
+than growing without limit. `tests/perf.test.js` asserts the flat statistics
+scaling, the mining latency, and the 160k-value memory ceiling.
+
+### Mining memory
+
+Mining streams the candidate features and keeps only the `P` cheapest usable
+negatives per pair, so its working set is `O(P²)` on top of the stored
+candidate features, independent of the total number of candidates. Combined
+with the compact step encoding, a 10k-candidate / 64-dim batch set stays within
+roughly 20–25 MiB of anonymous data on top of the Node baseline.
 
 ## Layout
 
 ```
 app/numerics.js   correctly rounded summation (Fsum)
 app/dd.js         double-double primitives
+app/mining.js     bottleneck negative assignment (Hopcroft–Karp + bisection)
 app/bn.js         coordinator core (no I/O)
 app/codec.js      base64 typed-array helpers
+app/errors.js     shared HTTP-mappable error types
 app/server.js     HTTP service
 tests/            core, API and performance suites
 bench/mem.js      standalone memory/latency benchmark

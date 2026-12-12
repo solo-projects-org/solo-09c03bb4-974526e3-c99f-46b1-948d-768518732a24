@@ -8,7 +8,7 @@
     "node": ">=18"
   },
   "scripts": {
-    "start": "node --max-old-space-size=48 --max-semi-space-size=1 app/server.js",
+    "start": "node --max-old-space-size=32 --max-semi-space-size=1 --v8-pool-size=0 app/server.js",
     "test": "node tests/core.test.js && node tests/api.test.js && node tests/perf.test.js",
     "test:core": "node tests/core.test.js",
     "test:api": "node tests/api.test.js",

@@ -21,13 +21,19 @@
  *   POST   /v1/forward           {step_id?}       -> y, dx, dgamma, dbeta, stats
  *   POST   /v1/commit            {eta, delta, base_version?}
  *   POST   /v1/infer             {x, mask?}       -> y from current m, v
+ *   POST   /v1/mine              {pairs:[{id,mask?,label,anchor,positive}]}
+ *
+ * Micro-batch samples may carry `image` (an image id) and `label` (its class).
+ * The last four accepted commits keep their valid labelled images as the
+ * candidate pool for /v1/mine.
  *
  * Configuration (environment):
  *   PORT, HOST, DIM, EPS, ALPHA, MAX_PENDING_VALUES, MAX_BODY_BYTES
  */
 
 const http = require('http');
-const { Coordinator, ValidationError, LimitError } = require('./bn');
+const { Coordinator } = require('./bn');
+const { ValidationError, LimitError } = require('./errors');
 const { decodeF64, decodeU8, encodeF64 } = require('./codec');
 
 const MAX_BODY_BYTES = intEnv('MAX_BODY_BYTES', 32 * 1024 * 1024);
@@ -103,21 +109,28 @@ function decodeStep(body, dim) {
     if (!Array.isArray(gs) || gs.length !== n) {
       throw new ValidationError('x and g must have the same length');
     }
+    const images = body.images;
+    const labels = body.labels;
     const items = new Array(n);
     for (let i = 0; i < n; i++) {
       items[i] = { x: xs[i], g: gs[i], mask: Array.isArray(masks) ? masks[i] : masks };
+      if (Array.isArray(images)) items[i].image = images[i];
+      if (Array.isArray(labels)) items[i].label = labels[i];
     }
     return { id, items };
   }
 
   const xFlat = typeof xs === 'string' ? decodeF64(xs) : Float64Array.from(xs);
+  if (typeof xs === 'string') body.x = undefined; // let the base64 string go early
   const gFlat = typeof gs === 'string' ? decodeF64(gs) : Float64Array.from(gs);
+  if (typeof gs === 'string') body.g = undefined;
   if (xFlat.length !== gFlat.length) {
     throw new ValidationError('x and g payloads must have the same length');
   }
   let maskArr = null;
   if (masks !== undefined && masks !== null) {
     maskArr = typeof masks === 'string' ? decodeU8(masks) : Uint8Array.from(masks);
+    if (typeof masks === 'string') body.masks = undefined;
   }
   const n = count !== undefined ? count : xFlat.length / dim;
   if (!Number.isInteger(n) || n < 0) throw new ValidationError('count must be a non-negative integer');
@@ -126,6 +139,31 @@ function decodeStep(body, dim) {
   }
   if (maskArr && maskArr.length !== n) {
     throw new ValidationError('masks payload length must equal count');
+  }
+  const images = body.images;
+  const labels = body.labels;
+  if (images !== undefined && (!Array.isArray(images) || images.length !== n)) {
+    throw new ValidationError('images payload length must equal count');
+  }
+  if (labels !== undefined && (!Array.isArray(labels) || labels.length !== n)) {
+    throw new ValidationError('labels payload length must equal count');
+  }
+  // Packed form: the coordinator consumes the flat arrays directly, so no
+  // per-item objects are materialised (important at 10k-image scale).
+  if (Array.isArray(images) && Array.isArray(labels)) {
+    return {
+      id,
+      packed: { xs: xFlat, gs: gFlat, masks: maskArr, images, labels, count: n },
+      release: () => {
+        // The JSON body is no longer referenced; let the large base64 strings
+        // and their decoded buffers be collected before more work happens.
+        body.x = undefined;
+        body.g = undefined;
+        body.masks = undefined;
+        body.images = undefined;
+        body.labels = undefined;
+      },
+    };
   }
   const items = new Array(n);
   for (let i = 0; i < n; i++) {
@@ -136,6 +174,8 @@ function decodeStep(body, dim) {
       g[c] = gFlat[i * dim + c];
     }
     items[i] = { x, g, mask: maskArr ? maskArr[i] : 1 };
+    if (Array.isArray(images)) items[i].image = images[i];
+    if (Array.isArray(labels)) items[i].label = labels[i];
   }
   return { id, items };
 }
@@ -152,11 +192,16 @@ function send(res, status, payload) {
 
 function readBody(req, limit) {
   return new Promise((resolve, reject) => {
+    // Buffers are pooled straight into the incoming queue; the chunks are
+    // concatenated once, with no intermediate UTF-16 string.
     const chunks = [];
     let size = 0;
+    let settled = false;
     req.on('data', (chunk) => {
+      if (settled) return;
       size += chunk.length;
       if (size > limit) {
+        settled = true;
         const err = new ValidationError(`request body exceeds ${limit} bytes`);
         err.statusCode = 413;
         err.code = 'body_too_large';
@@ -166,15 +211,24 @@ function readBody(req, limit) {
       }
       chunks.push(chunk);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size));
+    });
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 
 function parseJson(buf) {
   if (buf.length === 0) return {};
   try {
-    return JSON.parse(buf.toString('utf8'));
+    // Buffers are valid input to JSON.parse and decode directly as UTF-8.
+    return JSON.parse(buf);
   } catch (e) {
     throw new ValidationError('request body must be valid JSON');
   }
@@ -240,6 +294,7 @@ function createHandler(coordinator) {
         const step = decodeStep(body, coordinator.dim);
         return await exclusive(async () => {
           const result = coordinator.writeStep(step);
+          if (step.release) step.release();
           return send(res, 200, result);
         });
       }
@@ -271,6 +326,12 @@ function createHandler(coordinator) {
       if (method === 'POST' && path === '/v1/infer') {
         const body = parseJson(await readBody(req, MAX_BODY_BYTES));
         return send(res, 200, coordinator.infer(body));
+      }
+
+      if (method === 'POST' && path === '/v1/mine') {
+        const body = parseJson(await readBody(req, MAX_BODY_BYTES));
+        const result = coordinator.mineNegatives(body);
+        return send(res, 200, result);
       }
 
       if (method === 'GET' && path === '/v1/loss') {

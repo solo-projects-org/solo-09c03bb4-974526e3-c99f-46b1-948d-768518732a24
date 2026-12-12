@@ -172,6 +172,68 @@ function request(port, method, path, body) {
     assert.strictEqual((await call('GET', '/v1/slices')).body.slices.length, 0);
   });
 
+  await test('labelled samples expose images and labels and mine over HTTP', async () => {
+    await call('POST', '/v1/reset');
+    const r = await call('POST', '/v1/steps', {
+      id: 'round',
+      items: [
+        { x: 0, g: 1, image: 'a', label: 'A' },
+        { x: 10, g: 1, image: 'b', label: 'B' },
+        { x: -10, g: 1, image: 'c', label: 'B' },
+        { x: 3, g: 1, image: 'd', label: 'A' },
+      ],
+    });
+    assert.strictEqual(r.status, 200);
+    const listed = await call('GET', '/v1/steps');
+    assert.strictEqual(listed.body.steps[0].items[1].image, 'b');
+    assert.strictEqual(listed.body.steps[0].items[1].label, 'B');
+    const c = await call('POST', '/v1/commit', { eta: 0.01, delta: 1e300 });
+    assert.strictEqual(c.body.committed, true);
+
+    const m = await call('POST', '/v1/mine', {
+      pairs: [{ id: 'p1', label: 'A', anchor: 1, positive: 2 }],
+    });
+    assert.strictEqual(m.status, 200);
+    assert.strictEqual(m.body.solved, true);
+    assert.strictEqual(m.body.version, c.body.version);
+    assert.strictEqual(m.body.pairs.length, 1);
+    const chosen = m.body.pairs[0];
+    assert.ok(['b', 'c'].includes(chosen.negative));
+    assert.ok(chosen.gap > 0);
+
+    const unsolvable = await call('POST', '/v1/mine', {
+      pairs: [
+        { id: 'p1', label: 'B', anchor: 0, positive: 1 },
+        { id: 'p2', label: 'B', anchor: 0, positive: 1 },
+      ],
+    });
+    // Class B can only take class-A images (a, d): two pairs, two candidates,
+    // so a solution exists.  Ask for three pairs to exhaust them.
+    const tooMany = await call('POST', '/v1/mine', {
+      pairs: [
+        { id: 'p1', label: 'B', anchor: 0, positive: 1 },
+        { id: 'p2', label: 'B', anchor: 0, positive: 1 },
+        { id: 'p3', label: 'B', anchor: 0, positive: 1 },
+      ],
+    });
+    assert.strictEqual(tooMany.body.solved, false);
+    assert.deepStrictEqual(tooMany.body.pairs, []);
+    void unsolvable;
+  });
+
+  await test('duplicate image ids in one round are a 409', async () => {
+    await call('POST', '/v1/reset');
+    await call('POST', '/v1/steps', {
+      id: 'a',
+      items: [{ x: 0, g: 1, image: 'X', label: 'L' }],
+    });
+    const r = await call('POST', '/v1/steps', {
+      id: 'b',
+      items: [{ x: 1, g: 1, image: 'X', label: 'L' }],
+    });
+    assert.strictEqual(r.status, 409);
+  });
+
   server.close();
   console.log(`\n${passed} passed, ${failures.length} failed`);
   if (failures.length > 0) process.exit(1);

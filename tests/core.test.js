@@ -378,6 +378,315 @@ test('all pending steps are cleared exactly on an accepted commit', () => {
   assert.strictEqual(c.state().pending_values, 0);
 });
 
+// ------------------------------------------------------- labelled samples
+
+function labelledBatch(round, count = 4, dim = 2) {
+  const items = [];
+  for (let i = 0; i < count; i++) {
+    items.push({
+      x: Array.from({ length: dim }, (_, c) => Math.sin(round * 1.7 + i * 0.9 + c)),
+      g: new Array(dim).fill(1),
+      image: `r${round}i${i}`,
+      label: `c${(round + i) % 3}`,
+    });
+  }
+  return { id: `r${round}`, items };
+}
+
+function committedRounds(c, n, dim) {
+  for (let r = 0; r < n; r++) {
+    c.writeStep(labelledBatch(r, 4, dim));
+    const res = c.commit({ eta: 0.01, delta: Number.MAX_VALUE });
+    assert.strictEqual(res.committed, true, res.reason);
+  }
+}
+
+test('a valid image id may appear only once in a round', () => {
+  const c = new Coordinator({ dim: 2 });
+  c.writeStep({ id: 'a', items: [{ x: [1, 1], g: [1, 1], image: 'X', label: 'L' }] });
+  assert.throws(
+    () => c.writeStep({ id: 'b', items: [{ x: [2, 2], g: [1, 1], image: 'X', label: 'L' }] }),
+    /already appears/,
+  );
+  assert.throws(
+    () =>
+      c.writeStep({
+        id: 'c',
+        items: [
+          { x: [2, 2], g: [1, 1], image: 'Y', label: 'L' },
+          { x: [3, 3], g: [1, 1], image: 'Y', label: 'L' },
+        ],
+      }),
+    /more than once/,
+  );
+  // A masked item is ignored and never claims an id.
+  c.writeStep({ id: 'd', items: [{ x: [4, 4], g: [1, 1], image: 'X', label: 'L', mask: 0 }] });
+});
+
+test('relabelling or re-imaging a live batch is a conflict; retransmission is not', () => {
+  const c = new Coordinator({ dim: 2 });
+  const items = [{ x: [1, 1], g: [1, 1], image: 'X', label: 'L' }];
+  c.writeStep({ id: 'a', items });
+  assert.strictEqual(c.writeStep({ id: 'a', items }).duplicate, true);
+  assert.throws(
+    () => c.writeStep({ id: 'a', items: [{ x: [1, 1], g: [1, 1], image: 'X', label: 'M' }] }),
+    /different content/,
+  );
+  assert.throws(
+    () => c.writeStep({ id: 'a', items: [{ x: [1, 1], g: [1, 1], image: 'Z', label: 'L' }] }),
+    /different content/,
+  );
+});
+
+test('candidate pool keeps the last four successful commits', () => {
+  const c = new Coordinator({ dim: 2 });
+  committedRounds(c, 6, 2);
+  const ids = c._candidatePool().ids;
+  // Rounds 2..5 survive (rounds 0..1 fall out of the four-commit window).
+  assert.strictEqual(ids.length, 16);
+  assert.ok(ids.every((id) => /^r[2-5]i/.test(id)), ids.join(','));
+});
+
+test('candidate pool ignores masked items and duplicate ids take the newest', () => {
+  const c = new Coordinator({ dim: 2 });
+  // Both rounds keep >= 2 valid items, so both commits are accepted.
+  c.writeStep({ id: 'a', items: [
+    { x: [0, 0], g: [1, 1], image: 'dup', label: 'old' },
+    { x: [1, 1], g: [1, 1], image: 'gone', label: 'L' },
+    { x: [1.5, 1.5], g: [1, 1], image: 'keep', label: 'L' },
+  ] });
+  c.commit({ eta: 0.01, delta: Number.MAX_VALUE });
+  c.writeStep({ id: 'b', items: [
+    { x: [2, 2], g: [1, 1], image: 'dup', label: 'new' },
+    { x: [3, 3], g: [1, 1], image: 'masked', label: 'L', mask: 0 },
+    { x: [4, 4], g: [1, 1], image: 'other', label: 'L' },
+  ] });
+  c.commit({ eta: 0.01, delta: Number.MAX_VALUE });
+  const pool = c._candidatePool();
+  // The masked image never enters the pool; `dup` resolves to its newest copy.
+  assert.deepStrictEqual(pool.ids, ['dup', 'gone', 'keep', 'other']);
+  assert.strictEqual(pool.labels[pool.ids.indexOf('dup')], 'new');
+  assert.strictEqual(pool.ids.includes('masked'), false);
+});
+
+test('withdrawals and rejected commits never change the candidate pool', () => {
+  const c = new Coordinator({ dim: 2 });
+  committedRounds(c, 2, 2);
+  const before = c._candidatePool().ids.slice();
+  c.writeStep(labelledBatch(9, 4, 2));
+  c.withdrawStep('r9');
+  // A rejected commit (insufficient valid items after masking) must not add to
+  // the pool either.
+  c.writeStep({ id: 'x', items: [{ x: [0, 0], g: [0, 0], image: 'nope', label: 'L', mask: 0 }] });
+  const rej = c.commit({ eta: 0.01, delta: Number.MAX_VALUE });
+  assert.strictEqual(rej.committed, false);
+  assert.deepStrictEqual(c._candidatePool().ids, before);
+});
+
+test('reset clears the candidate pool', () => {
+  const c = new Coordinator({ dim: 2 });
+  committedRounds(c, 2, 2);
+  assert.ok(c._candidatePool().ids.length > 0);
+  c.reset();
+  assert.strictEqual(c._candidatePool().ids.length, 0);
+});
+
+// ------------------------------------------------------------ mining
+
+/** Direct feature space (identity projection) for exact expectations. */
+function identityCoordinator(dim) {
+  const c = new Coordinator({ dim });
+  return c;
+}
+
+test('mining returns one distinct, heterogeneous, strictly farther negative per pair', () => {
+  const c = new Coordinator({ dim: 2 });
+  // Candidates at known positions, one class per image.
+  const pts = [
+    { image: 'a', label: 'A', x: [0, 0] },
+    { image: 'b', label: 'B', x: [10, 0] },
+    { image: 'c', label: 'B', x: [0, 10] },
+    { image: 'd', label: 'A', x: [10, 10] },
+  ];
+  c.writeStep({ id: 'round', items: pts.map((p) => ({ x: p.x, g: [1, 1], image: p.image, label: p.label })) });
+  c.commit({ eta: 0.01, delta: Number.MAX_VALUE });
+
+  const res = c.mineNegatives({
+    pairs: [
+      { id: 'p1', label: 'A', anchor: [1, 1], positive: [2, 1] },
+      { id: 'p2', label: 'A', anchor: [1, 1], positive: [2, 1] },
+    ],
+  });
+  assert.strictEqual(res.solved, true);
+  assert.strictEqual(res.pairs.length, 2);
+  const negatives = res.pairs.map((p) => p.negative);
+  assert.strictEqual(new Set(negatives).size, 2, 'negatives must be distinct');
+  // With v=1, m=0, eps=1 the projection scales by 1/sqrt(2), preserving order.
+  for (const p of res.pairs) {
+    const cand = pts.find((q) => q.image === p.negative);
+    assert.notStrictEqual(cand.label, 'A');
+    assert.ok(p.gap > 0);
+  }
+});
+
+test('mining minimizes the worst gap over the batch', () => {
+  const c = new Coordinator({ dim: 1 });
+  // Candidates at 10 (B) and 100 (B); pairs at 0 and 95.
+  c.writeStep({ id: 'r', items: [
+    { x: 10, g: 1, image: 'near', label: 'B' },
+    { x: 100, g: 1, image: 'far', label: 'B' },
+  ] });
+  c.commit({ eta: 0.01, delta: Number.MAX_VALUE });
+  // Projection: gamma=1, beta=0, m=0.5*(55)=27.5, v=1 -> subtract 27.5.
+  // Pair A at 5 (positive 6) and pair B at 60 (positive 61), same labels so
+  // they must take different negatives: the assignment swapping is optimal.
+  const res = c.mineNegatives({
+    pairs: [
+      { id: 'p1', label: 'A', anchor: [5], positive: [6] },
+      { id: 'p2', label: 'A', anchor: [60], positive: [61] },
+    ],
+  });
+  assert.strictEqual(res.solved, true);
+  assert.strictEqual(new Set(res.pairs.map((p) => p.negative)).size, 2);
+  // Worst gap must be no more than the worse of the two "natural" pairings.
+  assert.ok(res.pairs.every((p) => p.gap <= res.threshold + 1e-12));
+});
+
+test('mining is unsolvable when a class has no heterogeneous candidates', () => {
+  const c = new Coordinator({ dim: 1 });
+  c.writeStep({ id: 'r', items: [
+    { x: 1, g: 1, image: 'a', label: 'A' },
+    { x: 2, g: 1, image: 'b', label: 'A' },
+  ] });
+  c.commit({ eta: 0.01, delta: Number.MAX_VALUE });
+  const res = c.mineNegatives({ pairs: [{ id: 'p', label: 'A', anchor: [0], positive: [1] }] });
+  assert.strictEqual(res.solved, false);
+  assert.strictEqual(res.reason, 'no_feasible_assignment');
+  assert.deepStrictEqual(res.pairs, []);
+});
+
+// ---------------------------------------------- mining determinism
+
+const DIM = 48;
+
+function seededVec(seed) {
+  const v = new Float64Array(DIM);
+  let s = (seed * 2654435761) >>> 0;
+  for (let i = 0; i < DIM; i++) {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    v[i] = (s / 2 ** 32 - 0.5) * 4;
+  }
+  return v;
+}
+
+function miningCandidates(rounds = 4, perRound = 12) {
+  const items = [];
+  for (let r = 0; r < rounds; r++) {
+    for (let i = 0; i < perRound; i++) {
+      const k = r * perRound + i;
+      items.push({
+        x: Array.from(seededVec(1000 + k)),
+        g: new Array(DIM).fill(1),
+        image: `img${String(k).padStart(4, '0')}`,
+        label: `class${k % 7}`,
+      });
+    }
+  }
+  return items;
+}
+
+function buildForMining(items, grouping) {
+  const c = new Coordinator({ dim: DIM });
+  const per = Math.ceil(items.length / grouping);
+  for (let g = 0; g < grouping; g++) {
+    const slice = items.slice(g * per, (g + 1) * per);
+    if (slice.length === 0) continue;
+    c.writeStep({ id: `g${g}`, items: slice });
+  }
+  const res = c.commit({ eta: 0.01, delta: Number.MAX_VALUE });
+  assert.strictEqual(res.committed, true, res.reason);
+  return c;
+}
+
+function miningRequest(order) {
+  const pairs = [
+    { id: 'p03', label: 'class1', anchor: Array.from(seededVec(200)), positive: Array.from(seededVec(201)) },
+    { id: 'p01', label: 'class2', anchor: Array.from(seededVec(202)), positive: Array.from(seededVec(203)) },
+    { id: 'p02', label: 'class3', anchor: Array.from(seededVec(204)), positive: Array.from(seededVec(205)) },
+  ];
+  return { pairs: order === 'reversed' ? pairs.slice().reverse() : pairs };
+}
+
+test('split / merge / reorder leaves negative choices and gaps unchanged', () => {
+  const items = miningCandidates();
+  const a = buildForMining(items, 1);
+  const b = buildForMining(items, 5);
+  const ra = a.mineNegatives(miningRequest());
+  const rb = b.mineNegatives(miningRequest());
+  assert.strictEqual(ra.solved, true);
+  assert.strictEqual(rb.solved, true);
+  assert.deepStrictEqual(
+    ra.pairs.map((p) => p.negative),
+    rb.pairs.map((p) => p.negative),
+  );
+  for (let i = 0; i < ra.pairs.length; i++) {
+    close(ra.pairs[i].gap, rb.pairs[i].gap, 1e-9, 'gap grouping');
+  }
+
+  const rr = a.mineNegatives(miningRequest('reversed'));
+  assert.deepStrictEqual(
+    rr.pairs.map((p) => ({ id: p.id, negative: p.negative })),
+    ra.pairs.map((p) => ({ id: p.id, negative: p.negative })),
+  );
+});
+
+test('changing padded / masked values keeps every pair on the same image', () => {
+  const items = miningCandidates();
+  const c = buildForMining(items, 2);
+  const base = c.mineNegatives(miningRequest());
+  // Add a masked padding item with arbitrary garbage to every class: masked
+  // payloads must not influence anything, including the mining gaps.
+  const padded = new Coordinator({ dim: DIM });
+  const per = Math.ceil(items.length / 2);
+  for (let g = 0; g < 2; g++) {
+    const slice = items.slice(g * per, (g + 1) * per).concat([
+      { x: Array.from(seededVec(9000 + g)), g: new Array(DIM).fill(7), image: `pad${g}`, label: 'class0', mask: 0 },
+    ]);
+    padded.writeStep({ id: `g${g}`, items: slice });
+  }
+  assert.strictEqual(padded.commit({ eta: 0.01, delta: Number.MAX_VALUE }).committed, true);
+  const moved = padded.mineNegatives(miningRequest());
+  assert.deepStrictEqual(
+    moved.pairs.map((p) => p.negative),
+    base.pairs.map((p) => p.negative),
+  );
+  for (let i = 0; i < base.pairs.length; i++) {
+    close(base.pairs[i].gap, moved.pairs[i].gap, 1e-9, 'gap padding');
+  }
+});
+
+test('every reported gap equals the squared inference-distance difference', () => {
+  const items = miningCandidates();
+  const c = buildForMining(items, 3);
+  const res = c.mineNegatives(miningRequest());
+  const dist = (u, v) => {
+    let s = 0;
+    for (let i = 0; i < DIM; i++) s += (u[i] - v[i]) ** 2;
+    return s;
+  };
+  for (const pair of res.pairs) {
+    const req = miningRequest().pairs.find((p) => p.id === pair.id);
+    const cand = items.find((it) => it.image === pair.negative);
+    const anchorOut = c.infer({ x: req.anchor }).y;
+    const positiveOut = c.infer({ x: req.positive }).y;
+    const negOut = c.infer({ x: cand.x }).y;
+    const expected = dist(negOut, anchorOut) - dist(positiveOut, anchorOut);
+    close(pair.gap, expected, 1e-9, `${pair.id} gap`);
+    assert.ok(expected > 0, 'negative farther than positive');
+    assert.notStrictEqual(cand.label, req.label);
+  }
+});
+
 // ---------------------------------------------------------------- summary
 
 console.log(`\n${passed} passed, ${failures.length} failed`);
